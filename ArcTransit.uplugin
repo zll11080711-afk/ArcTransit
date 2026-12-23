@@ -1,0 +1,29 @@
+{
+  "FileVersion": 3,
+  "Version": 0,
+  "VersionName": "0.2.2",
+  "SemVersion": "0.2.2",
+  "GameVersion": "523335 || 588266",
+  "FriendlyName": "人体电磁弹射装置",
+  "Description": "Electromagnetic Human Launcher. Pick a point on the map and fly in a high arc with optional landing protection.",
+  "Category": "Modding",
+  "CreatedBy": "ArcTransit",
+  "CanContainContent": true,
+  "EnabledByDefault": true,
+  "Installed": false,
+  "IsBetaVersion": true,
+  "Plugins": [
+    {
+      "Name": "SML",
+      "Enabled": true,
+      "SemVersion": ">=3.12.1"
+    }
+  ],
+  "Modules": [
+    {
+      "Name": "ArcTransit",
+      "Type": "Runtime",
+      "LoadingPhase": "Default"
+    }
+  ]
+}
