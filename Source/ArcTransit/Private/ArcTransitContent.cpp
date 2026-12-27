@@ -69,7 +69,7 @@ void UArcTransitWorld::DispatchLifecycleEvent(ELifecyclePhase Phase){
     }
     Super::DispatchLifecycleEvent(Phase);
     UWorld* W=GetWorld();
-    if(Phase!=ELifecyclePhase::INITIALIZATION||!W||!Origin||W->GetNetMode()!=NM_Standalone)return;
+    if(Phase!=ELifecyclePhase::INITIALIZATION||!W||!Origin||W->GetNetMode()==NM_Client)return;
     TSharedRef<FTimerHandle> Handle=MakeShared<FTimerHandle>();
     W->GetTimerManager().SetTimer(*Handle,FTimerDelegate::CreateWeakLambda(this,[Handle,Origin,W](){
         if(!W->HasBegunPlay())return;

@@ -1,8 +1,8 @@
 {
   "FileVersion": 3,
   "Version": 0,
-  "VersionName": "0.2.2",
-  "SemVersion": "0.2.2",
+  "VersionName": "0.3.0",
+  "SemVersion": "0.3.0",
   "GameVersion": "523335 || 588266",
   "FriendlyName": "人体电磁弹射装置",
   "Description": "Electromagnetic Human Launcher. Pick a point on the map and fly in a high arc with optional landing protection.",

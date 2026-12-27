@@ -1,4 +1,10 @@
 #include "ArcPad.h"
+#include "ArcControl.h"
+#include "FGPlayerController.h"
+#include "FGMapFunctionLibrary.h"
+#include "FGMinimapCaptureActor.h"
+#include "GameFramework/GameStateBase.h"
+#include "Net/UnrealNetwork.h"
 #include "ArcCommon.h"
 #include "ArcDestination.h"
 #include "ArcLandingProtection.h"
@@ -19,6 +25,9 @@
 #include "Sound/SoundWaveProcedural.h"
 #include "Components/AudioComponent.h"
 #include "UObject/UnrealType.h"
+#include "FGGameUserSettings.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
 
 namespace {
 UStaticMesh* Model(FName N){
@@ -92,7 +101,7 @@ void AArcPad::BeginPlay(){
     if(GetPowerInfo())Socket->SetPowerInfo(GetPowerInfo());
     Super::BeginPlay();
     if(GetPowerInfo()&&Socket->GetPowerInfo()!=GetPowerInfo())Socket->SetPowerInfo(GetPowerInfo());
-    if(GetNetMode()!=NM_Standalone)return;
+    Publish();
     if(FApp::CanEverRender()){
         for(int i=7;i<12;i++)if(Parts[i]->GetStaticMesh())Coils.Add(Parts[i]->CreateDynamicMaterialInstance(0));
         if(Parts[1]->GetStaticMesh())Lamp=Parts[1]->CreateDynamicMaterialInstance(1);
@@ -102,6 +111,7 @@ void AArcPad::BeginPlay(){
     SetPeriod(.055f);
 }
 void AArcPad::EndPlay(const EEndPlayReason::Type Why){
+    EndChargeSound();
     if(GetWorld())GetWorldTimerManager().ClearTimer(Clock);
     Disengage();
     Super::EndPlay(Why);
@@ -165,122 +175,286 @@ void AArcPad::Glow(double Wave,bool Enabled){
         D->SetScalarParameterValue(TEXT("Pulse"),Pulse);
     }
 }
-bool AArcPad::Energized() const {return !GetIsDismantled()&&HasPower()&&!IsProductionPaused();}
+namespace {
+UArcControl* Calls(APlayerController* PC){
+    auto* FG=Cast<AFGPlayerController>(PC);
+    return FG?FG->GetRemoteCallObjectOfClass<UArcControl>():nullptr;
+}
+}
+
+void AArcPad::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const{
+    Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+    DOREPLIFETIME(AArcPad,Motion);
+}
+bool AArcPad::Energized() const {
+    return !GetIsDismantled()&&(HasAuthority()?(HasPower()&&!IsProductionPaused()):Motion.bOn);
+}
+double AArcPad::ServerTime()const{
+    auto* W=GetWorld();
+    const auto* GS=W->GetGameState();
+    return GS?GS->GetServerWorldTimeSeconds():W->GetTimeSeconds();
+}
+void AArcPad::Publish(){
+    if(!HasAuthority()||GetNetMode()==NM_Standalone)return;
+    FlushNetDormancy();
+    ++Motion.Sequence;Motion.bOn=Energized();Motion.Step=uint8(Phase);
+    Motion.Began=Start;Motion.Seconds=float(Span);
+    Motion.Heading=float(Rotation);Motion.Angle=float(Elevation);
+    ForceNetUpdate();
+    if(Phase==EStage::Slew||Phase==EStage::Restore)MulticastCue(Motion);
+}
+void AArcPad::Observe(const FArcPadMotion& Cue){
+    if(HasAuthority()||int32(Cue.Sequence-Display.Sequence)<=0)return;
+    Display=Cue;
+    if(Phase==EStage::Ready&&HasActorBegunPlay()){
+        const bool Active=Display.Step==uint8(EStage::Slew)||Display.Step==uint8(EStage::Restore);
+        SetPeriod(Active?.016f:.055f);
+        if(!Active){Pose(0,38);Glow(-1,Energized());}
+    }
+}
+void AArcPad::OnRep_Motion(){Observe(Motion);}
+void AArcPad::MulticastCue_Implementation(const FArcPadMotion& Cue){Observe(Cue);}
+bool AArcPad::OwnsRide(APlayerController* PC,uint32 Ticket)const{
+    return PC&&Ticket&&Ticket==Ride&&Controller.Get()==PC&&(Picking()||Slewing());
+}
+bool AArcPad::ValidRider(APlayerController* PC,AFGCharacterPlayer* P)const{
+    if(!IsValid(PC)||!IsValid(P)||PC->GetPawn()!=P||P->GetController()!=PC||
+       P->IsDrivingVehicle()||(P->GetHealthComponent()&&P->GetHealthComponent()->IsDead()))return false;
+    auto* Move=P->GetCharacterMovement();
+    if(!Move||!Move->IsMovingOnGround())return false;
+    const auto Here=P->GetActorLocation(),Foot=Entrance();
+    const double H=P->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+    return FVector::DistSquared2D(Here,Foot)<=82.*82.&&FMath::Abs(Here.Z-Foot.Z-H-2.2)<42.;
+}
+void AArcPad::Board(APlayerController* PC){
+    auto* P=PC?Cast<AFGCharacterPlayer>(PC->GetPawn()):nullptr;
+    if(!HasAuthority()||Phase!=EStage::Ready||!Energized()||!ValidRider(PC,P))return;
+    if(++Ride==0)++Ride;
+    if(PC->IsLocalController()){
+        if(!Accept(PC,P,Ride))return;
+    }else{
+        auto* Remote=Calls(PC);
+        if(!Remote)return;
+        Pilot=P;Controller=PC;Phase=EStage::Pick;
+        Start=ServerTime();SetPeriod(.028f);
+        P->GetCharacterMovement()->StopMovementImmediately();
+        Remote->ClientGrant(this,Ride,P);
+    }
+    Publish();
+}
+bool AArcPad::Accept(APlayerController* PC,AFGCharacterPlayer* P,uint32 Ticket){
+    if(Phase!=EStage::Ready||!PC->IsLocalController()||PC->bShowMouseCursor||
+       PC->IsMoveInputIgnored()||!ValidRider(PC,P))return false;
+    NeedsExit=true;Pilot=P;Controller=PC;Phase=EStage::Pick;
+    Ride=Ticket;bSubmitted=false;
+    P->GetCharacterMovement()->StopMovementImmediately();
+    PC->SetIgnoreMoveInput(true);bHasInput=true;
+    Panel=SNew(SArcDestination,this,P);
+    if(!Panel->Open()){ReleaseLocal();return false;}
+    Start=ServerTime();SetPeriod(.028f);
+    return true;
+}
 void AArcPad::Disengage(){
     if(Panel){Panel->Close();Panel.Reset();}
     if(auto* PC=Controller.Get()){
         if(bHasLook)PC->SetIgnoreLookInput(false);
         if(bHasInput)PC->SetIgnoreMoveInput(false);
     }
-    bHasLook=bHasInput=false;
+    bSubmitted=bHasLook=bHasInput=false;
     Controller.Reset();Pilot.Reset();
+}
+void AArcPad::ReleaseLocal(){
+    EndChargeSound();Disengage();NeedsExit=true;
+    Phase=EStage::Ready;SetPeriod(.055f);
 }
 void AArcPad::Home(){
     Rotation=YawNow;Elevation=PitchNow;
     Span=.52+FMath::Abs(Rotation)/148.;
-    Start=GetWorld()->GetTimeSeconds();Phase=EStage::Restore;
+    Start=ServerTime();Phase=EStage::Restore;Publish();
 }
 void AArcPad::Cancel(){
-    Disengage();NeedsExit=true;
+    if(!Picking()&&!Slewing())return;
+    auto* PC=Controller.Get();
+    if(!HasAuthority()){
+        if(auto* Remote=Calls(PC))Remote->ServerCancel(this,Ride);
+        ReleaseLocal();return;
+    }
+    if(PC&&!PC->IsLocalController()){
+        if(auto* Remote=Calls(PC))Remote->ClientRelease(this,Ride,nullptr,FVector::ZeroVector);
+    }else if(PC)NeedsExit=true;
+    EndChargeSound();Disengage();
     if(Phase==EStage::Slew)Home();
-    else {Phase=EStage::Ready;SetPeriod(.055f);Glow(-1,Energized());}
+    else {Phase=EStage::Ready;SetPeriod(.055f);Glow(-1,Energized());Publish();}
 }
-bool AArcPad::Choose(const FVector& Point, bool bProtectLanding){
-    if(Phase!=EStage::Pick||!Pilot.IsValid()||!Controller.IsValid()||!Energized()||Point.ContainsNaN())return false;
-    const auto Trip=ATX::Estimate(Pilot.Get(),Point-Entrance());
-    if(Trip.Duration<=0)return false;
-    Impulse=Trip.Velocity;
+bool AArcPad::Choose(const FVector& Point,bool bProtectLanding){
+    auto* P=Pilot.Get();auto* PC=Controller.Get();
+    if(!Picking()||bSubmitted||!ValidRider(PC,P)||!Energized()||Point.ContainsNaN()||
+       FMath::Abs(Point.X)>1000000.||FMath::Abs(Point.Y)>1000000.)return false;
+    if(auto* Capture=UFGMapFunctionLibrary::GetMinimapCaptureActor(GetWorld())){
+        const auto UV=UFGMapFunctionLibrary::GetNormalizedPosition(Capture,Point);
+        if(UV.ContainsNaN()||UV.X<0.||UV.Y<0.||UV.X>1.||UV.Y>1.)return false;
+    }
+    const auto Trip=ATX::Estimate(P,Point-Entrance());
+    if(Trip.Duration<=0||Trip.Velocity.ContainsNaN())return false;
+    if(!HasAuthority()){
+        auto* Remote=Calls(PC);
+        if(!Remote)return false;
+        bSubmitted=true;
+        Remote->ServerChoose(this,Ride,FVector2D(Point.X,Point.Y),bProtectLanding);
+        return true;
+    }
     bProtectOnLaunch=bProtectLanding;
-    Rotation=FRotator::NormalizeAxis(Impulse.Rotation().Yaw-GetActorRotation().Yaw);
-    Elevation=FMath::Clamp(Impulse.Rotation().Pitch,28.,65.);
-    Span=.94+FMath::Abs(Rotation)/124.;
-    CameraAtEntry=Controller->GetControlRotation();
-    if(Panel){Panel->Close();Panel.Reset();}
-    Controller->SetIgnoreLookInput(true);bHasLook=true;
-    Start=GetWorld()->GetTimeSeconds();Phase=EStage::Slew;
-    SetPeriod(.016f);Tone(false);
+    Charge(Trip.Velocity,ServerTime());
+    if(!PC->IsLocalController()){
+        if(auto* Remote=Calls(PC))Remote->ClientCharge(this,Ride,Impulse,Start);
+        else {Cancel();return false;}
+    }
     UE_LOG(LogArcTransit,Log,TEXT("Destination selected %.1fm predicted %.2fs heading %.1f pitch %.1f"),FVector::Dist2D(Point,Entrance())/100.,Trip.Duration,Rotation,Elevation);
     return true;
 }
+void AArcPad::Charge(const FVector& Speed,double Started){
+    Impulse=Speed;
+    Rotation=FRotator::NormalizeAxis(Impulse.Rotation().Yaw-GetActorRotation().Yaw);
+    Elevation=FMath::Clamp(Impulse.Rotation().Pitch,28.,65.);
+    Span=.94+FMath::Abs(Rotation)/124.;
+    Start=Started;Phase=EStage::Slew;SetPeriod(.016f);
+    if(auto* PC=Controller.Get();PC&&PC->IsLocalController()){
+        CameraAtEntry=PC->GetControlRotation();
+        if(Panel){Panel->Close();Panel.Reset();}
+        PC->SetIgnoreLookInput(true);bHasLook=true;
+        Tone(false);
+    }
+    Publish();
+}
 void AArcPad::Depart(){
-    auto* P=Pilot.Get();
+    auto* P=Pilot.Get();auto* PC=Controller.Get();
+    if(!HasAuthority()||!ValidRider(PC,P)||!Energized()){Cancel();return;}
+    const bool Local=PC->IsLocalController();
+    if(!Local){
+        auto* Remote=Calls(PC);
+        if(!Remote){Cancel();return;}
+        Remote->ClientRelease(this,Ride,P,Impulse);
+    }
     Disengage();
     P->LaunchCharacter(Impulse,true,true);
     if(bProtectOnLaunch)UArcLandingProtection::Arm(P);
-    Tone(true);NeedsExit=true;Home();
+    if(Local){Tone(true);NeedsExit=true;}
+    Home();
     UE_LOG(LogArcTransit,Log,TEXT("Released to character movement %s"),*Impulse.ToCompactString());
 }
+void AArcPad::Animate(EStage Step,double Elapsed,double Duration,double Heading,double Slope,bool On){
+    if(Step==EStage::Restore){
+        const double E=1-Ease((Elapsed-.22)/Duration);
+        Pose(Heading*E,38+(Slope-38)*E);Glow(Elapsed*3.+.86,On);
+    }else if(Step==EStage::Slew){
+        const double V=Elapsed/Duration;
+        Pose(Heading*Ease(V/.85),38+(Slope-38)*Ease((V-.07)/.8));
+        Glow(FMath::Max(0.,(V-.43)/.62),On);
+    }
+}
 void AArcPad::Update(){
-    bool On=Energized();
-    if(On!=bWasPowered){Glow(-1,On);bWasPowered=On;}
-    auto* W=GetWorld();
-    const double Now=W->GetTimeSeconds();
+    const bool On=Energized();
+    if(On!=bWasPowered){Glow(-1,On);bWasPowered=On;Publish();}
+    const double Now=ServerTime();
     if(Phase==EStage::Restore){
-        const double V=FMath::Clamp((Now-Start-.22)/Span,0.,1.);
-        const double E=1-Ease(V);
-        Pose(Rotation*E,38+(Elevation-38)*E);Glow((Now-Start)*3.+.86,On);
-        if(V>=1){Phase=EStage::Ready;SetPeriod(.055f);}
+        Animate(Phase,Now-Start,Span,Rotation,Elevation,On);
+        if(Now-Start>=Span+.22){Phase=EStage::Ready;SetPeriod(.055f);Publish();}
         return;
     }
-    auto* PC=W->GetFirstPlayerController();
-    auto* P=PC?Cast<AFGCharacterPlayer>(PC->GetPawn()):nullptr;
-    auto* Move=P?P->GetCharacterMovement():nullptr;
-    if(!P||!Move||!PC->IsLocalController()||P->IsDrivingVehicle()||(P->GetHealthComponent()&&P->GetHealthComponent()->IsDead())){
-        if(Phase!=EStage::Ready)Cancel();
-        return;
-    }
-    const FVector Here=P->GetActorLocation(),Foot=Entrance();
-    const double R2=FVector::DistSquared2D(Here,Foot);
-    if(Phase==EStage::Ready&&R2>110.*110.){NeedsExit=false;return;}
-    const double H=P->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
-    const FVector Seat=Foot+FVector(0,0,H+2.2);
-    bool Near=R2<=82.*82.&&FMath::Abs(Here.Z-Seat.Z)<42;
     if(Phase==EStage::Ready){
-        if(!Near||NeedsExit||!Move->IsMovingOnGround()||PC->bShowMouseCursor||PC->IsMoveInputIgnored())return;
-        NeedsExit=true;if(!On)return;
-        Pilot=P;Controller=PC;Phase=EStage::Pick;
-        Move->StopMovementImmediately();
-        PC->SetIgnoreMoveInput(true); bHasInput=true;
-        Panel=SNew(SArcDestination,this,P);
-        if(!Panel->Open()){Cancel();return;}
-        Start=Now;SetPeriod(.028f);
+        if(!HasAuthority()){
+            if(Display.Step&&Display.Seconds>.01f&&(Display.Step==uint8(EStage::Slew)||Display.Step==uint8(EStage::Restore))){
+                Animate(EStage(Display.Step),Now-Display.Began,Display.Seconds,Display.Heading,Display.Angle,On);
+                return;
+            }
+            if(YawNow!=0.||PitchNow!=38.){Pose(0,38);Glow(-1,On);}
+            if(Display.Step)return;
+        }
+        auto* PC=GetWorld()->GetFirstPlayerController();
+        if(!PC||!PC->IsLocalController())return;
+        auto* P=Cast<AFGCharacterPlayer>(PC->GetPawn());
+        if(!P||FVector::DistSquared(P->GetActorLocation(),Entrance())>260.*260.||
+           FVector::DistSquared2D(P->GetActorLocation(),Entrance())>110.*110.){NeedsExit=false;return;}
+        if(!On||NeedsExit||PC->bShowMouseCursor||PC->IsMoveInputIgnored()||!ValidRider(PC,P))return;
+        if(HasAuthority())Board(PC);
+        else if(Now-RequestAt>.65){
+            if(auto* Remote=Calls(PC)){RequestAt=Now;Remote->ServerBoard(this);}
+        }
         return;
     }
-    if(!On||!Near||Pilot.Get()!=P||Controller.Get()!=PC||!Move->IsMovingOnGround()){Cancel();return;}
-    if(Phase==EStage::Pick){
-        if(!PC->bShowMouseCursor||!Panel){Cancel();return;}
-        if(R2>1.)P->SetActorLocation(FMath::VInterpConstantTo(Here,Seat,.028f,392.f),true);
-        return;
+    auto* PC=Controller.Get();auto* P=Pilot.Get();
+    if(!On||!ValidRider(PC,P)){Cancel();return;}
+    const bool Local=PC->IsLocalController();
+    if(Picking()){
+        if((Local&&(!PC->bShowMouseCursor||!Panel))||(!Local&&Now-Start>180.)){Cancel();return;}
+    }else{
+        if(Local&&(PC->bShowMouseCursor||PC->WasInputKeyJustPressed(EKeys::Escape))){Cancel();return;}
+        Animate(Phase,Now-Start,Span,Rotation,Elevation,On);
     }
-    if(PC->bShowMouseCursor||PC->WasInputKeyJustPressed(EKeys::Escape)){Cancel();return;}
+    const FVector Here=P->GetActorLocation();
+    const FVector Seat=Entrance()+FVector(0,0,P->GetCapsuleComponent()->GetScaledCapsuleHalfHeight()+2.2);
+    if(FVector::DistSquared2D(Here,Seat)>1.)
+        P->SetActorLocation(FMath::VInterpConstantTo(Here,Seat,Picking()?.028f:.016f,392.f),true);
+    if(Picking())return;
     const double V=(Now-Start)/Span;
-    const double E=Ease(V/.85);
-    Pose(Rotation*E,38+(Elevation-38)*Ease((V-.07)/.8)); Glow(FMath::Max(0.,(V-.43)/.62),On);
-    if(R2>1.)P->SetActorLocation(FMath::VInterpConstantTo(Here,Seat,.016f,392.f),true);
-    FRotator Aim=CameraAtEntry;
-    Aim.Yaw+=FRotator::NormalizeAxis(Impulse.Rotation().Yaw-CameraAtEntry.Yaw)*E;
-    Aim.Pitch+=FRotator::NormalizeAxis(Elevation-CameraAtEntry.Pitch)*Ease(V/.9);
-    PC->SetControlRotation(Aim);
-    if(V>=1.)Depart();
+    if(Local){
+        FRotator Aim=CameraAtEntry;
+        Aim.Yaw+=FRotator::NormalizeAxis(Impulse.Rotation().Yaw-CameraAtEntry.Yaw)*Ease(V/.85);
+        Aim.Pitch+=FRotator::NormalizeAxis(Elevation-CameraAtEntry.Pitch)*Ease(V/.9);
+        PC->SetControlRotation(Aim);
+    }
+    if(V>=1.&&HasAuthority())Depart();
+    else if(!HasAuthority()&&Now-Start>Span+10.)Cancel();
+}
+namespace {
+constexpr int32 PadRate=24000;
+const TArray<uint8>& PadRecording(bool Launch){
+    static TArray<uint8> Data[2];
+    static bool Read[2]={false,false};
+    const int I=Launch?1:0;
+    if(!Read[I]){
+        Read[I]=true;
+        const auto Path=FPaths::ProjectDir()/TEXT("Mods/ArcTransit/Resources/Audio")/(Launch?TEXT("launch.s16le"):TEXT("charge.s16le"));
+        if(!FFileHelper::LoadFileToArray(Data[I],*Path)||Data[I].Num()<2048||Data[I].Num()%2||Data[I].Num()>PadRate*8){
+            Data[I].Reset();
+            UE_LOG(LogTemp,Warning,TEXT("ArcTransit unavailable sound %s"),*Path);
+        }
+    }
+    return Data[I];
+}
+float PadGain(){
+    float Level=1.f;
+    if(const auto* S=UFGGameUserSettings::GetFGGameUserSettings();S&&S->HasInitialized()){
+        for(const auto* Key:{TEXT("RTPC.Menu_Volume_Master"),TEXT("RTPC.Menu_Volume_SoundEffects")}){
+            const auto V=S->GetOptionValue(Key,FVariant(1.f));
+            if(V.GetType()==EVariantTypes::Float)Level*=FMath::Clamp(V.GetValue<float>(),0.f,1.f);
+        }
+    }
+    return Level;
+}
+}
+void AArcPad::EndChargeSound(){
+    if(auto* A=ChargeSound.Get())A->FadeOut(.045f,0.f);
+    ChargeSound.Reset();
 }
 void AArcPad::Tone(bool Launch){
-    if(!FApp::CanEverRender()||!GetWorld()->GetAudioDeviceRaw())return;
-    const double Dur=Launch?.67:Span;
-    constexpr int Rate=24000;
-    TArray<int16> Audio; Audio.SetNumUninitialized(FMath::RoundToInt(Dur*Rate));
-    FRandomStream Noise(FMath::Rand());
-    double Phi=0;
-    for(int i=0;i<Audio.Num();++i){
-        const double Time=double(i)/Rate,V=Time/Dur;
-        const double Freq=Launch?48+119*FMath::Exp(-19*V):105+178*V*V;
-        Phi+=2*UE_PI*Freq/Rate;
-        const double Env=Launch?FMath::Min(1.,100*V)*FMath::Exp(-6*V):FMath::Sin(UE_PI*V)*.41;
-        const double A=FMath::Sin(Phi)+.4*FMath::Sin(2.005*Phi)+.25*FMath::Sin(5.007*Phi);
-        Audio[i]=int16(Env*8000*(A+Noise.FRandRange(-1,1)*(Launch?.86:.059)));
-    }
+    EndChargeSound();
+    UWorld* W=GetWorld();
+    if(!W||!FApp::CanEverRender()||!W->AllowAudioPlayback()||!W->GetAudioDeviceRaw())return;
+    const float Gain=PadGain()*(Launch?.56f:.42f);
+    if(Gain<.001f)return;
+    const auto& PCM=PadRecording(Launch);
+    if(PCM.IsEmpty())return;
+    const float Seconds=float(PCM.Num())/(2*PadRate);
+    // The winding ends when the servo reaches its chosen heading.
+    const float Duration=Launch?Seconds:FMath::Clamp(float(Span),.90f,2.50f);
     auto* Wave=NewObject<USoundWaveProcedural>();
-    Wave->SetSampleRate(Rate);Wave->NumChannels=1;Wave->Duration=Dur;Wave->bLooping=false;
-    Wave->QueueAudio(reinterpret_cast<const uint8*>(Audio.GetData()),Audio.Num()*2);
-    if(auto* A=UGameplayStatics::SpawnSound2D(this,Wave,.4f))A->FadeOut(Dur,0.f);
+    Wave->SetSampleRate(PadRate);Wave->NumChannels=1;Wave->Duration=Seconds;Wave->bLooping=false;
+    Wave->QueueAudio(PCM.GetData(),PCM.Num());
+    if(auto* A=UGameplayStatics::SpawnSound2D(this,Wave,Gain,Seconds/Duration)){
+        if(!Launch)ChargeSound=A;
+        FTimerHandle Timer;
+        W->GetTimerManager().SetTimer(Timer,FTimerDelegate::CreateWeakLambda(A,[A](){A->FadeOut(.04f,0.f);}),Duration-.035f,false);
+    }
 }
 
